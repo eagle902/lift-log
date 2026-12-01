@@ -269,6 +269,10 @@ body[data-day="test"] .chips button[aria-pressed="true"]{color:#111}
 .tgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
 .tgrid label{font-size:11.5px;color:var(--ink-3);display:flex;flex-direction:column;gap:2px}
 .warnnote{color:var(--warn)}
+details.pnotes{border:1px solid var(--line);border-radius:10px;background:var(--surface);padding:7px 12px;font-size:13px;color:var(--ink-2)}
+details.pnotes summary{cursor:pointer;color:var(--ink-3);font-weight:600}
+details.pnotes div{white-space:pre-wrap;margin-top:6px}
+.addon-h{font-family:var(--display);font-weight:600;font-size:14px;letter-spacing:.08em;text-transform:uppercase;color:var(--cardio);margin:6px 0 -2px}
 @media (max-width:360px){.cgrid{grid-template-columns:repeat(2,1fr)}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
@@ -445,9 +449,9 @@ function sessionKcal(s){
   const bw=sessionBW(s), parts=[]; let total=0, mins=0;
   const exs=s.exercises||[];
   if(exs.length){
-    // Time from first ticked set to save; early in a session (or with no clock) use sets × (rest + ~35 s), whichever is larger.
+    // Working time only: each logged set counts ~35 s of effort plus its rest. Waiting and idle time are not counted.
     const bySets=exs.reduce((a,e)=>{ const pe=(program[s.day]||[]).find(x=>x.id===e.id); return a+(e.sets||[]).length*(((pe&&pe.rest)||60)+35)/60; },0);
-    const m = s.day!=='cardio' ? Math.max(Number(s.durationMin)||0, bySets) : bySets;
+    const m = (Number(s.durationMin)>0) ? Math.min(Number(s.durationMin), bySets) : bySets;
     const met = s.day==='cardio' ? MET.light : MET.lift, k=Math.round(met*bw*m/60);
     parts.push({label:(s.day==='cardio'?'add-on':'lifting')+' '+Math.round(m)+' min', kcal:k}); total+=k; mins+=m;
   }
@@ -515,6 +519,8 @@ let deload = LS.get('ppl-deload', {});             // {lastAt, activeUntil, snoo
 const editOpen = {};
 let foods = LS.get('ppl-food', {});                // date -> free text of what was eaten
 let foodDate = null;                               // null = today
+let macros = LS.get('ppl-macros', {});             // date -> {k: kcal, p: protein g, c: carbs g, f: fat g}
+const MACRO_FLOOR = {p:60, k:1700};                // agreed baseline: 60 g protein, at least ~1,700 kcal eaten
 let photoCache = [];                               // photos waiting in this phone's app storage
 
 /* ---------- food log ---------- */
@@ -544,7 +550,7 @@ function appendFood(item){
   else lines.push((isToday?hhmm()+' ':'')+item);
   setFood(date, lines.join('\n'));
 }
-function foodLine(date){ const t=foods[date]; return t ? '\n\nFOOD — '+fmtDate(date)+'\n'+t.trim() : ''; }
+function foodLine(date){ const t=foods[date], m=macroLine(date); return (t ? '\n\nFOOD — '+fmtDate(date)+'\n'+t.trim() : '')+(m ? (t?'\n':'\n\n')+'Day totals: '+m : ''); }
 function foodWeekText(){
   const out=[]; for(let i=6;i>=0;i--){ const d=daysAgoISO(i); if(foods[d]) out.push(fmtDate(d)+': '+foods[d].trim().split('\n').join(' · ')); }
   return out.length ? '\n\nFOOD (last 7 days)\n'+out.join('\n') : '';
@@ -567,13 +573,65 @@ function renderFood(){
   }
   main.innerHTML=h;
 }
-function foodShareText(){ const d=curFoodDate(); return 'LIFT LOG — food, '+fmtDate(d)+'\n'+((foods[d]||'').trim()||'(nothing logged)'); }
+/* ---------- macro history ---------- */
+// Reads lines like "MACROS 2026-11-25: 1112 kcal · P 62 · C 143 · F 35" (several per paste are fine).
+function parseMacros(txt, fallbackDate){
+  const out=[];
+  String(txt||'').split(/\n|;/).forEach(line=>{
+    const k=line.match(/(\d{2,5})\s*kcal/i), pr=line.match(/\bP(?:rotein)?\s*[:=]?\s*(\d+(?:\.\d+)?)/i);
+    if(!k || !pr) return;
+    const d=(line.match(/(\d{4}-\d{2}-\d{2})/)||[])[1] || fallbackDate;
+    const c=line.match(/\bC(?:arbs?)?\s*[:=]?\s*(\d+(?:\.\d+)?)/i), f=line.match(/\bF(?:at)?\s*[:=]?\s*(\d+(?:\.\d+)?)/i);
+    out.push({d, k:+k[1], p:+pr[1], c:c?+c[1]:null, f:f?+f[1]:null});
+  });
+  return out;
+}
+function saveMacros(d, m){ if(!m) delete macros[d]; else macros[d]=m; LS.set('ppl-macros', macros); }
+function macroLine(d){ const m=macros[d]; if(!m) return ''; return m.k+' kcal · P '+m.p+' g'+(m.c!=null?' · C '+m.c+' g':'')+(m.f!=null?' · F '+m.f+' g':''); }
+function macroAvg(days){
+  const rows=[]; for(let i=0;i<days;i++){ const d=daysAgoISO(i); if(macros[d]) rows.push(macros[d]); }
+  if(!rows.length) return null;
+  const a=k=>{ const v=rows.map(r=>r[k]).filter(x=>x!=null); return v.length?Math.round(v.reduce((x,y)=>x+y,0)/v.length):null; };
+  return {n:rows.length, k:a('k'), p:a('p'), c:a('c'), f:a('f'), pHit:rows.filter(r=>r.p>=MACRO_FLOOR.p).length, kHit:rows.filter(r=>r.k>=MACRO_FLOOR.k).length};
+}
+function macrosWeekText(){
+  const a=macroAvg(7); if(!a) return '';
+  let t='\n\nMACROS (last 7 days, '+a.n+' logged): avg '+a.k+' kcal · P '+a.p+' g'+(a.c!=null?' · C '+a.c+' g':'')+(a.f!=null?' · F '+a.f+' g':'')+
+    ' — protein 60+ on '+a.pHit+'/'+a.n+' days, 1,700+ kcal on '+a.kHit+'/'+a.n+' days';
+  for(let i=6;i>=0;i--){ const d=daysAgoISO(i); if(macros[d]) t+='\n'+fmtDate(d)+': '+macroLine(d); }
+  return t;
+}
+function macrosHTML(date){
+  const m=macros[date]||{}, fld=(k,lab)=>'<label>'+lab+'<div class="field"><input type="number" inputmode="decimal" data-mac="'+k+'" value="'+esc(m[k]??'')+'"></div></label>';
+  let h='<section class="panel"><h2>Day totals · '+esc(date===todayISO()?'today':fmtDate(date))+'</h2>'+
+    '<div class="editbox">'+fld('k','kcal')+fld('p','Protein g')+fld('c','Carbs g')+fld('f','Fat g')+'</div>'+
+    '<textarea id="macroPaste" style="min-height:52px" placeholder="Or paste the MACROS line(s) from Claude here"></textarea>'+
+    '<button type="button" class="btn" data-act="mac-paste">Save pasted totals</button>'+
+    '<div class="hint">Baseline: protein 60 g+, food 1,700 kcal+. Extra protein days are a bonus.</div>';
+  const a7=macroAvg(7), a28=macroAvg(28);
+  if(a7) h+='<div class="hint" style="color:var(--ink-2)">7-day average ('+a7.n+' days): <b>'+a7.k+' kcal · P '+a7.p+' g</b>'+(a7.c!=null?' · C '+a7.c+' g':'')+(a7.f!=null?' · F '+a7.f+' g':'')+' · protein 60+ on '+a7.pHit+'/'+a7.n+' days'+
+    (a28&&a28.n>a7.n?'<br>28-day average ('+a28.n+' days): '+a28.k+' kcal · P '+a28.p+' g':'')+'</div>';
+  const ds=Object.keys(macros).sort().reverse().slice(0,21);
+  if(ds.length){
+    h+='<table class="prog"><thead><tr><th>Day</th><th class="r">kcal</th><th class="r">P</th><th class="r">C</th><th class="r">F</th></tr></thead><tbody>'+
+      ds.map(d=>{ const x=macros[d], low=x.p<MACRO_FLOOR.p||x.k<MACRO_FLOOR.k;
+        return '<tr><td>'+esc(fmtDate(d))+'</td><td class="r num"'+(x.k<MACRO_FLOOR.k?' style="color:var(--warn)"':'')+'>'+x.k+'</td><td class="r num"'+(x.p<MACRO_FLOOR.p?' style="color:var(--warn)"':'')+'>'+x.p+'</td><td class="r num">'+(x.c??'–')+'</td><td class="r num">'+(x.f??'–')+'</td></tr>'; }).join('')+
+      '</tbody></table>';
+  }
+  return h+'</section>';
+}
+function foodShareText(){ const d=curFoodDate(), m=macroLine(d); return 'LIFT LOG — food, '+fmtDate(d)+'\n'+((foods[d]||'').trim()||'(nothing logged)')+(m?'\nDay totals: '+m:''); }
 function foodAction(act,b){
   if(act==='fchip'){ appendFood(b.dataset.v); render(); const ta=document.getElementById('foodText'); if(ta){ ta.scrollTop=ta.scrollHeight; } toast('Added: '+b.dataset.v); }
   else if(act==='food-share'){ shareText(foodShareText(), document.getElementById('foodText'), true); }
   else if(act==='food-copy'){ copyText(foodShareText(), document.getElementById('foodText'), 'Food copied'); }
   else if(act==='food-day'){ foodDate=b.dataset.v; render(); window.scrollTo(0,0); }
   else if(act==='food-today'){ foodDate=null; render(); }
+  else if(act==='mac-paste'){
+    const ta=document.getElementById('macroPaste'), got=parseMacros(ta?ta.value:'', curFoodDate());
+    if(!got.length){ toast('No totals found — expected e.g. "1112 kcal · P 62 · C 143 · F 35"'); return; }
+    got.forEach(x=>saveMacros(x.d,{k:x.k,p:x.p,c:x.c,f:x.f})); render(); toast('Saved totals for '+got.map(x=>fmtDate(x.d)).join(', '));
+  }
 }
 
 /* ---------- photos: kept on the phone until shared, removed the day after sharing ---------- */
@@ -851,12 +909,26 @@ function renderDay(day){
   else h += '<div class="timing" style="color:var(--ink-3)">The clock starts when you tick your first set.</div>';
   if(planFinished()) h += CHECKIN;
   const note = (program.notes && program.notes[day]) || (day==='cardio' ? CARDIO_MENU : '');
-  if(note) h += '<div class="coachnote"><b>'+(day==='cardio'?'Ideas for today':'Plan for this session'+(program.label?' · '+esc(program.label):''))+'</b>'+esc(note)+'</div>';
+  if(note) h += '<details class="pnotes"><summary>'+(day==='cardio'?'Cardio ideas':'Plan notes'+(program.label?' · '+esc(program.label):''))+'</summary><div>'+esc(note)+'</div></details>';
   if(day!=='cardio') h += deloadBanner();
-  h += checkinHTML(d) + habitsHTML();
+  h += checkinHTML(d);
+  // Cardio
+  h += '<section class="extras"><h2>'+(day==='cardio'?'Cardio':'Cardio <small style="text-transform:none;letter-spacing:0;font-weight:500">before or after lifting</small>')+'</h2>';
+  d.cardio.forEach((c,ci)=>{
+    const def = CARDIO[c.type]||CARDIO.treadmill;
+    h += '<div class="cardio" data-ci="'+ci+'"><div class="ctypes" role="group" aria-label="Machine">';
+    Object.keys(CARDIO).forEach(k=>{ h += '<button type="button" data-act="ctype" data-v="'+k+'" aria-pressed="'+(c.type===k)+'">'+CARDIO[k].label+'</button>'; });
+    h += '</div><div class="cgrid">';
+    def.f.forEach(f=>{
+      const [lab,unit,mode]=CF[f];
+      h += '<label>'+lab+'<div class="field"><input id="c-'+day+'-'+ci+'-'+f+'" data-cf="'+f+'" '+(mode==='time'?'type="text" inputmode="text" autocomplete="off" placeholder="25 or 2:30"':mode==='text'?'type="text" inputmode="numeric" placeholder="2:30"':'type="number" step="any" inputmode="'+mode+'"')+' value="'+esc(c[f]??'')+'">'+(unit?'<span>'+unit+'</span>':'')+'</div></label>';
+    });
+    h += '</div>'+(d.cardio.length>1?'<button type="button" class="link" style="color:var(--ink-3);align-self:flex-start" data-act="crm">Remove this cardio</button>':'')+'</div>';
+  });
+  h += '<button type="button" class="link" style="align-self:flex-start" data-act="cadd">+ Add another cardio machine</button></section>';
   if(day!=='cardio') h += '<div class="progress'+(totalSets&&doneSets>=totalSets?' full':'')+'" aria-label="Sets done"><b style="width:'+(totalSets?Math.round(doneSets/totalSets*100):0)+'%"></b></div>';
 
-  if(day==='cardio' && list.length) h += '<div class="coachnote" style="border-left-color:var(--cardio)"><b style="color:var(--cardio)">Optional add-on · about 12 min</b>'+esc((program.notes&&program.notes.cardioAddon)||'Easy work after your walk. Skip it if energy is 2 or lower, or your back is above 3/10. Log only what you do.')+'</div>';
+  if(day==='cardio' && list.length) h += '<h2 class="addon-h">After the walk · optional, about 12 min</h2>';
   list.forEach(ex=>{
     const e = d.entries[ex.id] || {sets:[]};
     const sug = suggestion(ex);
@@ -923,26 +995,12 @@ function renderDay(day){
     h += '<button type="button" class="add" data-act="add">+ Add an exercise to '+DAYS[day].label+' day</button>';
   }
 
-  // Cardio
-  h += '<section class="extras"><h2>Cardio</h2>';
-  d.cardio.forEach((c,ci)=>{
-    const def = CARDIO[c.type]||CARDIO.treadmill;
-    h += '<div class="cardio" data-ci="'+ci+'"><div class="ctypes" role="group" aria-label="Machine">';
-    Object.keys(CARDIO).forEach(k=>{ h += '<button type="button" data-act="ctype" data-v="'+k+'" aria-pressed="'+(c.type===k)+'">'+CARDIO[k].label+'</button>'; });
-    h += '</div><div class="cgrid">';
-    def.f.forEach(f=>{
-      const [lab,unit,mode]=CF[f];
-      h += '<label>'+lab+'<div class="field"><input id="c-'+day+'-'+ci+'-'+f+'" data-cf="'+f+'" '+(mode==='time'?'type="text" inputmode="text" autocomplete="off" placeholder="25 or 2:30"':mode==='text'?'type="text" inputmode="numeric" placeholder="2:30"':'type="number" step="any" inputmode="'+mode+'"')+' value="'+esc(c[f]??'')+'">'+(unit?'<span>'+unit+'</span>':'')+'</div></label>';
-    });
-    h += '</div>'+(d.cardio.length>1?'<button type="button" class="link" style="color:var(--ink-3);align-self:flex-start" data-act="crm">Remove this cardio</button>':'')+'</div>';
-  });
-  h += '<button type="button" class="link" style="align-self:flex-start" data-act="cadd">+ Add another cardio machine</button></section>';
 
   const painColor = v => v==null?'':(v<=3?'var(--ok)':v<=5?'var(--warn)':'var(--bad)');
   const EN=['Empty','Low','OK','Good','Plenty'];
-  let liveK=null; try{ liveK=sessionKcal(draftToSession(d)); }catch(e){}
+  let liveK=null; try{ liveK=sessionKcal(draftToSession(doneOnly(d))); }catch(e){}
   h += '<section class="extras"><h2>How it went</h2>'+
-    (liveK?'<div class="hint" style="color:var(--ink-2)">Estimated burn so far: <b>~'+liveK.total+' kcal</b> ('+esc(liveK.parts.map(p=>p.label+' ~'+p.kcal).join(' + '))+') · about '+liveK.above+' above resting. Rough estimate, ±20%.</div>':'')+
+    (liveK?'<div class="hint" style="color:var(--ink-2)">Estimated burn so far: <b>~'+liveK.total+' kcal</b> ('+esc(liveK.parts.map(p=>p.label+' ~'+p.kcal).join(' + '))+') · about '+liveK.above+' above resting. Counts ticked sets and cardio only, not waiting time. Rough estimate, ±20%.</div>':'')+
     '<div><div class="pain-note" style="margin-bottom:5px">'+(day==='cardio'?'Energy today':'Energy on the last sets')+'</div><div class="energy">';
   for(let v=1; v<=5; v++) h += '<button type="button" data-act="energy" data-v="'+v+'" aria-pressed="'+(d.energy===v)+'">'+v+' '+EN[v-1]+'</button>';
   h += '</div></div>'+
@@ -1267,7 +1325,7 @@ function commonAction(act, b){
 }
 
 /* ---------- backup ---------- */
-function backupJSON(){ return JSON.stringify({app:'ppl-lift-log',v:2,exportedAt:new Date().toISOString(),program,sessions,habits,tests,profile,diet,deload,foods}); }
+function backupJSON(){ return JSON.stringify({app:'ppl-lift-log',v:2,exportedAt:new Date().toISOString(),program,sessions,habits,tests,profile,diet,deload,foods,macros}); }
 function saveBackupFile(){
   const name='liftlog-backup-'+todayISO()+'.json', txt=backupJSON();
   const ok=()=>{ LS.set('ppl-lastBackup',todayISO()); render(); toast('Backup saved'); };
@@ -1290,7 +1348,7 @@ function restoreBackup(txt){
     const o=JSON.parse(txt); if(!o||!Array.isArray(o.sessions)) return false;
     sessions=o.sessions; if(o.program&&o.program.push&&o.program.pull&&o.program.legs){ program=o.program; applyDays(); }
     if(o.habits) habits=o.habits; if(Array.isArray(o.tests)) tests=o.tests; if(o.profile) profile=o.profile;
-    if(o.diet!==undefined) diet=o.diet; if(o.deload) deload=o.deload; if(o.foods){ foods=o.foods; LS.set('ppl-food',foods); }
+    if(o.diet!==undefined) diet=o.diet; if(o.deload) deload=o.deload; if(o.foods){ foods=o.foods; LS.set('ppl-food',foods); } if(o.macros){ macros=o.macros; LS.set('ppl-macros',macros); }
     LS.set('ppl-sessions',sessions); LS.set('ppl-program',program); LS.set('ppl-habits',habits); LS.set('ppl-tests',tests);
     LS.set('ppl-profile',profile); LS.set('ppl-diet',diet); LS.set('ppl-deload',deload);
     render(); return true;
@@ -1527,7 +1585,7 @@ function buildReport(mode){
     let t='LIFT LOG — last 7 days: '+wk.length+' sessions ('+lbls.map(l=>wk.filter(s=>dayLabel(s)===l).length+' '+l).join(', ')+')\n';
     t+='Cardio total: '+walks+' of '+(DAYS.cardio.goalMin||120)+' min goal'+(backs.length?' · Lower back range '+Math.min(...backs)+'–'+Math.max(...backs)+'/10':'')+'\n';
     [weekKcalText(), habitsText(), paceText(), dietText(), deloadText(), energyLinkText()].filter(Boolean).forEach(x=>t+=x+'\n');
-    return t+'\n'+wk.map(sessionBlock).join('\n\n')+foodWeekText();
+    return t+'\n'+wk.map(sessionBlock).join('\n\n')+foodWeekText()+macrosWeekText();
   }
   const rows=progressRows().filter(r=>r.pts.length);
   let t='LIFT LOG — progress since first logged session\n(score = average of all sets, weight and reps combined as estimated one-rep max; assisted moves use that day\'s body weight minus assist; carries = kg × steps)\n';
@@ -1756,7 +1814,7 @@ main.addEventListener('click',e=>{
       if(!d.startedAt) d.startedAt=new Date().toISOString();
       keepAwake(true);
       const tot=(program[tab]||[]).reduce((a,x)=>a+x.sets,0), dn=Object.values(d.entries).reduce((a,e)=>a+(e.sets||[]).filter(x=>x&&x.done).length,0);
-      const kNow=(()=>{ try{ const k=sessionKcal(draftToSession(d)); return k?k.total:0; }catch(e){ return 0; } })();
+      const kNow=(()=>{ try{ const k=sessionKcal(draftToSession(doneOnly(d))); return k?k.total:0; }catch(e){ return 0; } })();
       if(tot && dn>=tot) setTimeout(()=>toast('Every set done · ~'+kNow+' kcal burned so far. Now the cardio.'),400);
       else if(d.entries[ex.id].sets.filter(x=>x&&x.done).length>=ex.sets) setTimeout(()=>toast(ex.name.replace(/\s*\(.*\)\s*$/,'')+' done · ~'+kNow+' kcal so far'),400);
     } else {
@@ -1892,6 +1950,11 @@ setInterval(()=>{
 main.addEventListener('change',e=>{
   const t=e.target;
   if(t.hasAttribute && t.hasAttribute('data-photo') && t.files && t.files.length){ const f=[...t.files]; t.value=''; addPhotos(f); }
+  else if(t.dataset && t.dataset.mac){
+    const d=curFoodDate(), m=Object.assign({k:null,p:null,c:null,f:null}, macros[d]||{});
+    m[t.dataset.mac] = t.value==='' ? null : Math.round(Number(t.value));
+    saveMacros(d, (m.k==null && m.p==null && m.c==null && m.f==null) ? null : m); render();
+  }
   else if(t.id==='foodDateIn'){ foodDate = (!t.value || t.value>=todayISO()) ? null : t.value; render(); }
 });
 function refreshShareLabels(){
@@ -1902,7 +1965,8 @@ loadPhotos();
 // Live "burned so far" counter in the bottom bar.
 var lastBurn=null;
 main.addEventListener("input",()=>setTimeout(updateBurn,0));
-function liveBurn(){ if(!DAY_TABS.includes(tab)) return null; try{ return sessionKcal(draftToSession(getDraft(tab))); }catch(e){ return null; } }
+function doneOnly(d){ const c=JSON.parse(JSON.stringify(d)); Object.values(c.entries||{}).forEach(e=>{ e.sets=(e.sets||[]).filter(x=>x&&x.done); }); return c; }
+function liveBurn(){ if(!DAY_TABS.includes(tab)) return null; try{ return sessionKcal(draftToSession(doneOnly(getDraft(tab)))); }catch(e){ return null; } }
 function updateBurn(){
   const box=document.getElementById('burn'), n=document.getElementById('burnN'); if(!box||!n) return;
   const k=liveBurn();
