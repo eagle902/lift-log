@@ -332,6 +332,14 @@ const CARDIO_MENU = "Pick one - whatever you will actually enjoy today:\n"+
  "Aim: breathing harder but still able to talk (heart rate around 110-125).";
 function isTimed(ex){ return !!ex.timed || /second/i.test(ex.name||''); }
 // Bodyweight-only moves (balance, planks, hangs, bird-dog): no weight box, only reps or seconds.
+// Timed holds done one side at a time (single-leg stand, side plank): log left and right separately.
+function isSided(ex){ return !!ex.sides || (isTimed(ex) && /each (leg|side)/i.test(ex.name||'')); }
+function swNextLabel(ex, e){
+  const sets=(e&&e.sets)||[]; let i=0; while(i<ex.sets && sets[i] && sets[i].done) i++;
+  if(i>=ex.sets) return 'all sets logged';
+  const st=sets[i]||{}; return 'Stop logs set '+(i+1)+' '+((st.L==null||st.L==='')?'LEFT':'RIGHT');
+}
+function sideMin(st){ const v=[st.L,st.R].filter(x=>x!=null && x!=='').map(Number); return v.length?Math.min(...v):null; }
 function isBodyOnly(ex){ return !ex.assist && !Number(ex.hint) && !(ex.coach&&Number(ex.coach.w)) && !Number(ex.step); }
 const sw={id:null,start:0,acc:0,running:false,beeped:false};
 const formOpen={};
@@ -855,7 +863,7 @@ function suggestion(ex){
 function setsText(sets, ex){
   const f=sets.filter(s=>s.w!=null||s.r!=null);
   if(ex && (isTimed(ex)||isBodyOnly(ex)) && f.every(s=>!Number(s.w)))
-    return f.map(s=>(s.r!=null&&s.r!==''?s.r:'?')+(isTimed(ex)?' s':'')).join(', ');
+    return f.map(s=>(s.L!=null||s.R!=null) ? 'L '+(s.L??'?')+' / R '+(s.R??'?')+' s' : (s.r!=null&&s.r!==''?s.r:'?')+(isTimed(ex)?' s':'')).join(', ');
   return f.map(s=>(s.w!=null&&s.w!==''?kg(s.w):'bw')+'×'+(s.r!=null&&s.r!==''?s.r:'?')).join(', ');
 }
 
@@ -958,6 +966,13 @@ function renderDay(day){
     h += '<div class="sets">';
     for(let i=0;i<ex.sets;i++){
       const s = e.sets[i] || {};
+      if(isSided(ex)){
+        h += '<div class="set'+(s.done?' is-done':'')+'" data-i="'+i+'"><span class="n">'+(i+1)+'</span>'+
+          '<div class="field"><input id="L-'+ex.id+'-'+i+'" inputmode="numeric" type="number" step="1" min="0" data-f="L" placeholder="'+ex.reps+'" value="'+esc(s.L??'')+'" aria-label="Set '+(i+1)+' left seconds"><span>s left</span></div>'+
+          '<div class="field"><input id="R-'+ex.id+'-'+i+'" inputmode="numeric" type="number" step="1" min="0" data-f="R" placeholder="'+ex.reps+'" value="'+esc(s.R??'')+'" aria-label="Set '+(i+1)+' right seconds"><span>s right</span></div>'+
+          '<button type="button" class="done" data-act="done" aria-pressed="'+(!!s.done)+'" aria-label="Mark set '+(i+1)+' done">'+CHECK+'</button></div>';
+        continue;
+      }
       h += '<div class="set'+(s.done?' is-done':'')+'" data-i="'+i+'"><span class="n">'+(i+1)+'</span>'+
         (isBodyOnly(ex) && !Number(s.w)
           ? '<div class="field" style="opacity:.55;justify-content:center"><span style="position:static">body weight</span></div>'
@@ -968,7 +983,7 @@ function renderDay(day){
     if(isTimed(ex)){
       const secs=swSeconds(ex.id), run=(sw.id===ex.id && sw.running);
       h += '</div><div class="sw'+(run?' running':'')+(secs>=ex.reps?' hit':'')+'" data-sw="'+esc(ex.id)+'"><span class="sw-t">'+fmtS(secs)+'</span>'+
-        '<small>target '+ex.reps+' s · Stop logs the next set</small>'+
+        '<small>target '+ex.reps+' s · '+(isSided(ex)?esc(swNextLabel(ex, e)):'Stop logs the next set')+'</small>'+
         '<button type="button" class="'+(run?'':'go')+'" data-act="sw-go">'+(run?'Stop':'Start')+'</button>'+
         '<button type="button" data-act="sw-reset">Reset</button>';
     }
@@ -1725,6 +1740,7 @@ main.addEventListener('input',e=>{
     d.entries[id]=d.entries[id]||{sets:[]};
     const s=d.entries[id].sets[i]=d.entries[id].sets[i]||{};
     s[t.dataset.f]= t.value===''?null:Number(t.value);
+    if(t.dataset.f==='L'||t.dataset.f==='R'){ s.r=sideMin(s); if(s.w==null) s.w=0; }
     putDraft(d);
   }
 });
@@ -1791,7 +1807,12 @@ main.addEventListener('click',e=>{
     const secs=Math.round(sw.acc/1000);
     const dd=getDraft(tab); dd.entries[ex.id]=dd.entries[ex.id]||{sets:[]};
     let i=0; while(i<ex.sets && dd.entries[ex.id].sets[i] && dd.entries[ex.id].sets[i].done) i++;
-    if(i<ex.sets && secs>0){
+    if(i<ex.sets && secs>0 && isSided(ex)){
+      const st=dd.entries[ex.id].sets[i]=dd.entries[ex.id].sets[i]||{};
+      if(st.w==null) st.w=0;
+      if(st.L==null || st.L===''){ st.L=secs; st.r=sideMin(st); toast('Set '+(i+1)+' left: '+secs+' s · now the right side'); }
+      else { st.R=secs; st.r=sideMin(st); st.done=true; if(!dd.startedAt) dd.startedAt=new Date().toISOString(); startRest(ex.rest||60); toast('Set '+(i+1)+': left '+st.L+' s · right '+secs+' s'); }
+    } else if(i<ex.sets && secs>0){
       const st=dd.entries[ex.id].sets[i]=dd.entries[ex.id].sets[i]||{};
       st.r=secs; if(st.w==null) st.w=0; st.done=true;
       if(!dd.startedAt) dd.startedAt=new Date().toISOString();
@@ -1877,7 +1898,7 @@ function draftToSession(d){
   const exercises=[];
   (program[d.day]||[]).forEach(ex=>{
     const e=d.entries[ex.id]; if(!e) return;
-    const sets=e.sets.filter(s=>s && (s.done || s.w!=null || s.r!=null)).map(s=>({w:s.w??null,r:s.r??null}));
+    const sets=e.sets.filter(s=>s && (s.done || s.w!=null || s.r!=null)).map(s=>{ const o={w:s.w??null,r:s.r??null}; if(s.L!=null) o.L=s.L; if(s.R!=null) o.R=s.R; return o; });
     if(sets.length){
       const o={id:ex.id,name:ex.name,assist:!!ex.assist,target:{sets:ex.sets,reps:ex.reps},sets};
       if(ex.repsMax) o.target.repsMax=ex.repsMax;
